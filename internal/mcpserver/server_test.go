@@ -303,3 +303,51 @@ func TestEndToEndPersonaRBACAndQueries(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewRoutes(t *testing.T) {
+	t.Parallel()
+
+	mux := http.NewServeMux()
+	RegisterPreviewRoutes(mux, Options{})
+
+	// GET /preview serves the dev preview host page.
+	reqHost := httptest.NewRequest(http.MethodGet, "/preview", nil)
+	recHost := httptest.NewRecorder()
+	mux.ServeHTTP(recHost, reqHost)
+
+	if recHost.Code != http.StatusOK {
+		t.Fatalf("GET /preview status = %d, want 200", recHost.Code)
+	}
+	if ct := recHost.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Errorf("GET /preview Content-Type = %q, want text/html", ct)
+	}
+	hostBody := recHost.Body.String()
+	for _, want := range []string{
+		`id="mcp-app-frame"`,
+		`sandbox="allow-scripts"`,
+		`src="/preview/app.html"`,
+		`ui/initialize`,
+		`ui/notifications/initialized`,
+		`open_metrics_explorer`,
+	} {
+		if !strings.Contains(hostBody, want) {
+			t.Errorf("GET /preview body missing %q", want)
+		}
+	}
+
+	// GET /preview/app.html serves the self-contained MCP App HTML.
+	reqApp := httptest.NewRequest(http.MethodGet, "/preview/app.html", nil)
+	recApp := httptest.NewRecorder()
+	mux.ServeHTTP(recApp, reqApp)
+
+	if recApp.Code != http.StatusOK {
+		t.Fatalf("GET /preview/app.html status = %d, want 200", recApp.Code)
+	}
+	if ct := recApp.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Errorf("GET /preview/app.html Content-Type = %q, want text/html", ct)
+	}
+	appBody := recApp.Body.String()
+	if !strings.Contains(appBody, "<html") || !strings.Contains(appBody, "<title>Metrics Explorer</title>") {
+		t.Errorf("GET /preview/app.html unexpected HTML (len=%d)", len(appBody))
+	}
+}
