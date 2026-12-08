@@ -1,0 +1,48 @@
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    command: start-dev --import-realm
+    ports:
+      - "8081:8080"
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HOSTNAME: http://localhost:8081
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HTTP_ENABLED: "true"
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ./deploy/keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q 200",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+
+  mcp-server:
+    build: .
+    ports:
+      - "8080:8080"
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    environment:
+      METRICS_ENV: production
+      METRICS_LOG_FORMAT: json
+      METRICS_HTTP_ADDR: :8080
+      METRICS_DB_DSN: file:/data/metrics.db
+      METRICS_AUTH_MODE: oauth
+      METRICS_RESOURCE_URL: http://localhost:8080/mcp
+      METRICS_PUBLIC_BASE_URL: http://localhost:8080
+      METRICS_OAUTH_ISSUER_URL: http://localhost:8081/realms/mcp
+      METRICS_OAUTH_JWKS_URL: http://keycloak:8080/realms/mcp/protocol/openid-connect/certs
+    volumes:
+      - metrics_data:/data
+
+volumes:
+  metrics_data:
