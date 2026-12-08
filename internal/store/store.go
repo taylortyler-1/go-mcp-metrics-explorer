@@ -8,8 +8,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/taylortyler-1/go-mcp-metrics-explorer/internal/metrics"
 	_ "modernc.org/sqlite"
 )
+
+var _ metrics.Store = (*Store)(nil)
+
+var metricAggregations = map[string]string{
+	"requests":       "SUM(requests)",
+	"tokens":         "SUM(tokens)",
+	"cost_usd":       "ROUND(SUM(cost_usd), 2)",
+	"p95_latency_ms": "MAX(p95_latency_ms)",
+}
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS daily_usage (
@@ -191,4 +201,114 @@ func (s *Store) Seed(ctx context.Context, anchorUTC time.Time, days int, reset b
 	}
 
 	return inserted, nil
+}
+
+// ListServices returns the distinct sorted service names present in daily_usage.
+func (s *Store) ListServices(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT service FROM daily_usage ORDER BY service ASC")
+	if err != nil {
+		return nil, fmt.Errorf("list services: %w", err)
+	}
+	defer rows.Close()
+
+	services := []string{}
+	for rows.Next() {
+		var svc string
+		if err := rows.Scan(&svc); err != nil {
+			return nil, fmt.Errorf("scan service: %w", err)
+		}
+		services = append(services, svc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate services: %w", err)
+	}
+	return services, nil
+}
+
+// QueryMetric returns daily time-series data points for a whitelisted metric and filter.
+func (s *Store) QueryMetric(ctx context.Context, metricKey string, filter metrics.QueryFilter) ([]metrics.DataPoint, error) {
+	aggExpr, ok := metricAggregations[metricKey]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", metrics.ErrUnknownMetric, metricKey)
+	}
+
+	service := strings.TrimSpace(filter.Service)
+	if service == "" {
+		service = "all"
+	}
+	groupBy := strings.ToLower(strings.TrimSpace(filter.GroupBy))
+	if groupBy == "" {
+		groupBy = metrics.GroupByTotal
+	}
+	if groupBy != metrics.GroupByTotal && groupBy != metrics.GroupByService {
+		return nil, fmt.Errorf("%w: group_by must be %q or %q", metrics.ErrInvalidFilter, metrics.GroupByTotal, metrics.GroupByService)
+	}
+
+	var maxDate string
+	if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(date), '') FROM daily_usage").Scan(&maxDate); err != nil {
+		return nil, fmt.Errorf("lookup latest date: %w", err)
+	}
+	if maxDate == "" {
+		return []metrics.DataPoint{}, nil
+	}
+
+	maxDateParsed, err := time.Parse("2006-01-02", maxDate)
+	if err != nil {
+		return nil, fmt.Errorf("parse latest date %q: %w", maxDate, err)
+	}
+	days := filter.Days
+	if days <= 0 {
+		days = 7
+	}
+	cutoffDate := maxDateParsed.AddDate(0, 0, -(days - 1)).Format("2006-01-02")
+
+	var (
+		query string
+		args  []any
+	)
+	switch {
+	case service == "all" && groupBy == metrics.GroupByTotal:
+		query = fmt.Sprintf(`
+			SELECT date, 'all' AS service, %s AS value
+			FROM daily_usage
+			WHERE date >= ?
+			GROUP BY date
+			ORDER BY date ASC`, aggExpr)
+		args = []any{cutoffDate}
+	case service == "all" && groupBy == metrics.GroupByService:
+		query = fmt.Sprintf(`
+			SELECT date, service, %s AS value
+			FROM daily_usage
+			WHERE date >= ?
+			GROUP BY date, service
+			ORDER BY date ASC, service ASC`, aggExpr)
+		args = []any{cutoffDate}
+	default:
+		query = fmt.Sprintf(`
+			SELECT date, service, %s AS value
+			FROM daily_usage
+			WHERE date >= ? AND service = ?
+			GROUP BY date, service
+			ORDER BY date ASC`, aggExpr)
+		args = []any{cutoffDate, service}
+	}
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query metric %q: %w", metricKey, err)
+	}
+	defer rows.Close()
+
+	points := []metrics.DataPoint{}
+	for rows.Next() {
+		var dp metrics.DataPoint
+		if err := rows.Scan(&dp.Date, &dp.Service, &dp.Value); err != nil {
+			return nil, fmt.Errorf("scan data point: %w", err)
+		}
+		points = append(points, dp)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate data points: %w", err)
+	}
+	return points, nil
 }
