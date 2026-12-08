@@ -150,8 +150,15 @@ func TestListToolsAndAppResource(t *testing.T) {
 	if readRes.Contents[0].MIMEType != AppMIMEType {
 		t.Errorf("resource MIME = %q, want %q", readRes.Contents[0].MIMEType, AppMIMEType)
 	}
-	if !strings.Contains(readRes.Contents[0].Text, "<html") {
-		t.Errorf("unexpected resource HTML: %q", readRes.Contents[0].Text)
+	html := readRes.Contents[0].Text
+	if !strings.Contains(html, "<html") || !strings.Contains(html, "<title>Metrics Explorer</title>") {
+		t.Errorf("unexpected resource HTML (missing built Metrics Explorer title): len=%d", len(html))
+	}
+	if strings.Contains(html, "<body>placeholder</body>") {
+		t.Error("resource HTML still contains placeholder content")
+	}
+	if strings.Contains(html, "<script src=") || strings.Contains(html, "<link ") {
+		t.Error("resource HTML must be self-contained without external script/link tags")
 	}
 }
 
