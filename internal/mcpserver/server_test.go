@@ -219,6 +219,12 @@ func TestEndToEndPersonaRBACAndQueries(t *testing.T) {
 			t.Errorf("total point service = %q, want all", pt.Service)
 		}
 	}
+	totalText := extractText(totalRes)
+	for _, want := range []string{"Summary: window_total=", "daily_avg=", "Daily values:", "[all]:"} {
+		if !strings.Contains(totalText, want) {
+			t.Errorf("get_metric text fallback missing %q:\n%s", want, totalText)
+		}
+	}
 
 	// Alice get_metric requests by service -> 21 multi-series points.
 	multiRes, err := alice.CallTool(ctx, &mcp.CallToolParams{
@@ -269,6 +275,10 @@ func TestEndToEndPersonaRBACAndQueries(t *testing.T) {
 	openSeries := decodeStructured[metrics.SeriesView](t, openSeriesRes)
 	if openSeries.View != "series" || len(openSeries.Points) != 7 {
 		t.Fatalf("open_metrics_explorer(requests) = view:%q points:%d, want series/7", openSeries.View, len(openSeries.Points))
+	}
+	openSeriesText := extractText(openSeriesRes)
+	if !strings.Contains(openSeriesText, "window_total=") || strings.Contains(openSeriesText, "Daily values:") {
+		t.Errorf("open_metrics_explorer text should include headline stats without full daily list, got:\n%s", openSeriesText)
 	}
 
 	// Bob: analyst + finance.

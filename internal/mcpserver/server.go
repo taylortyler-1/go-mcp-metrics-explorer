@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -106,7 +108,7 @@ func New(svc *metrics.Service, opts Options) *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_metric",
 		Title:       "Get Metric",
-		Description: "Query daily time-series points for a metric, enforcing RBAC roles and filter bounds.",
+		Description: "Query daily time-series values and summary statistics for a metric, enforcing RBAC roles and filter bounds. Prefer this headless tool for direct metric questions without launching the UI.",
 		Meta:        modelAndAppMeta,
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in GetMetricInput) (*mcp.CallToolResult, metrics.SeriesView, error) {
 		caller, err := auth.CallerFromRequest(ctx, req)
@@ -121,13 +123,13 @@ func New(svc *metrics.Service, opts Options) *mcp.Server {
 		if err != nil {
 			return nil, metrics.SeriesView{}, err
 		}
-		return textResult(formatSeriesSummary(view)), view, nil
+		return textResult(formatSeriesReport(view)), view, nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "open_metrics_explorer",
 		Title:       "Open Metrics Explorer",
-		Description: "Launch the interactive Metrics Explorer UI, starting on the catalog or directly on a metric chart.",
+		Description: "Launch the interactive Metrics Explorer UI iframe, starting on the catalog or a metric chart. Only call when the user explicitly asks to open the explorer or view an interactive chart.",
 		Meta: mcp.Meta{
 			"ui": map[string]any{
 				"resourceUri": AppResourceURI,
@@ -151,7 +153,7 @@ func New(svc *metrics.Service, opts Options) *mcp.Server {
 		if err != nil {
 			return nil, nil, err
 		}
-		return textResult(formatSeriesSummary(view)), view, nil
+		return textResult(formatExplorerSeriesSummary(view)), view, nil
 	})
 
 	return srv
@@ -198,7 +200,94 @@ func formatDescriptionSummary(v metrics.DescriptionView) string {
 		v.Name, v.Key, v.Unit, role, v.Accessible, v.Description)
 }
 
-func formatSeriesSummary(v metrics.SeriesView) string {
-	return fmt.Sprintf("Metric %s (%s) for %s: %d points (service=%s, days=%d, group_by=%s).",
-		v.Key, v.Unit, v.User, len(v.Points), v.Filter.Service, v.Filter.Days, v.Filter.GroupBy)
+func formatExplorerSeriesSummary(v metrics.SeriesView) string {
+	stats := summarizeSeriesStats(v)
+	if stats == "" {
+		return fmt.Sprintf("Opened Metrics Explorer on %s (%s, unit=%s) for %s: 0 points (service=%s, days=%d, group_by=%s).",
+			v.Name, v.Key, v.Unit, v.User, v.Filter.Service, v.Filter.Days, v.Filter.GroupBy)
+	}
+	return fmt.Sprintf("Opened Metrics Explorer on %s (%s, unit=%s) for %s (service=%s, days=%d, group_by=%s) — %s",
+		v.Name, v.Key, v.Unit, v.User, v.Filter.Service, v.Filter.Days, v.Filter.GroupBy, stats)
+}
+
+func formatSeriesReport(v metrics.SeriesView) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s (%s, unit=%s) for %s (service=%s, days=%d, group_by=%s, points=%d)\n",
+		v.Name, v.Key, v.Unit, v.User, v.Filter.Service, v.Filter.Days, v.Filter.GroupBy, len(v.Points))
+
+	if len(v.Points) == 0 {
+		b.WriteString("No data points returned for this filter.")
+		return b.String()
+	}
+
+	fmt.Fprintf(&b, "Summary: %s\n", summarizeSeriesStats(v))
+	b.WriteString("Daily values:\n")
+	for _, pt := range v.Points {
+		fmt.Fprintf(&b, "- %s [%s]: %s\n", pt.Date, pt.Service, formatMetricValue(pt.Value, v.Unit))
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func summarizeSeriesStats(v metrics.SeriesView) string {
+	if len(v.Points) == 0 {
+		return ""
+	}
+
+	dailySum := make(map[string]float64)
+	dailyMax := make(map[string]float64)
+	peakPt := v.Points[0]
+
+	for _, pt := range v.Points {
+		dailySum[pt.Date] += pt.Value
+		if cur, ok := dailyMax[pt.Date]; !ok || pt.Value > cur {
+			dailyMax[pt.Date] = pt.Value
+		}
+		if pt.Value > peakPt.Value {
+			peakPt = pt
+		}
+	}
+
+	dates := make([]string, 0, len(dailySum))
+	for d := range dailySum {
+		dates = append(dates, d)
+	}
+	slices.Sort(dates)
+	latestDate := dates[len(dates)-1]
+
+	if v.Unit == "ms" {
+		var sumMax float64
+		for _, d := range dates {
+			sumMax += dailyMax[d]
+		}
+		avgPeak := sumMax / float64(len(dates))
+		return fmt.Sprintf("days=%d, daily_avg_peak=%s, latest(%s)=%s, window_peak(%s %s)=%s",
+			len(dates),
+			formatMetricValue(avgPeak, v.Unit),
+			latestDate, formatMetricValue(dailyMax[latestDate], v.Unit),
+			peakPt.Date, peakPt.Service, formatMetricValue(peakPt.Value, v.Unit),
+		)
+	}
+
+	var windowTotal float64
+	for _, d := range dates {
+		windowTotal += dailySum[d]
+	}
+	dailyAvg := windowTotal / float64(len(dates))
+	return fmt.Sprintf("window_total=%s, daily_avg=%s, latest(%s)=%s, peak(%s %s)=%s",
+		formatMetricValue(windowTotal, v.Unit),
+		formatMetricValue(dailyAvg, v.Unit),
+		latestDate, formatMetricValue(dailySum[latestDate], v.Unit),
+		peakPt.Date, peakPt.Service, formatMetricValue(peakPt.Value, v.Unit),
+	)
+}
+
+func formatMetricValue(val float64, unit string) string {
+	switch unit {
+	case "USD":
+		return fmt.Sprintf("$%.2f", val)
+	case "ms":
+		return fmt.Sprintf("%.1f ms", val)
+	default:
+		return fmt.Sprintf("%d %s", int64(math.Round(val)), unit)
+	}
 }
