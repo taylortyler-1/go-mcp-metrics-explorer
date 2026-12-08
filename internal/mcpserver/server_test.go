@@ -1,0 +1,298 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/taylortyler-1/go-mcp-metrics-explorer/internal/auth"
+	"github.com/taylortyler-1/go-mcp-metrics-explorer/internal/metrics"
+	"github.com/taylortyler-1/go-mcp-metrics-explorer/internal/store"
+)
+
+type headerRoundTripper struct {
+	base    http.RoundTripper
+	headers map[string]string
+}
+
+func (h *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	for k, v := range h.headers {
+		clone.Header.Set(k, v)
+	}
+	return h.base.RoundTrip(clone)
+}
+
+func setupTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+
+	ctx := context.Background()
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = st.Close()
+	})
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+	if _, err := st.Seed(ctx, time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC), 30, false); err != nil {
+		t.Fatalf("Seed failed: %v", err)
+	}
+
+	svc := metrics.NewService(st)
+	srv := New(svc, Options{})
+	handler := auth.NewDevAuthMiddleware("alice", nil)(NewHTTPHandler(srv, nil))
+
+	httpSrv := httptest.NewServer(handler)
+	t.Cleanup(httpSrv.Close)
+	return httpSrv
+}
+
+func connectAsUser(t *testing.T, url string, debugUser string) *mcp.ClientSession {
+	t.Helper()
+
+	headers := map[string]string{}
+	if debugUser != "" {
+		headers["X-Debug-User"] = debugUser
+	}
+	httpClient := &http.Client{
+		Transport: &headerRoundTripper{
+			base:    http.DefaultTransport,
+			headers: headers,
+		},
+	}
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
+		Endpoint:             url,
+		HTTPClient:           httpClient,
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("client.Connect(%q) failed: %v", debugUser, err)
+	}
+	t.Cleanup(func() {
+		_ = session.Close()
+	})
+	return session
+}
+
+func decodeStructured[T any](t *testing.T, res *mcp.CallToolResult) T {
+	t.Helper()
+	b, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal StructuredContent failed: %v", err)
+	}
+	var out T
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("unmarshal StructuredContent failed: %v (raw=%s)", err, string(b))
+	}
+	return out
+}
+
+func extractText(res *mcp.CallToolResult) string {
+	var parts []string
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			parts = append(parts, tc.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func TestListToolsAndAppResource(t *testing.T) {
+	t.Parallel()
+
+	httpSrv := setupTestServer(t)
+	session := connectAsUser(t, httpSrv.URL, "")
+	ctx := context.Background()
+
+	toolsRes, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools failed: %v", err)
+	}
+
+	byName := make(map[string]*mcp.Tool, len(toolsRes.Tools))
+	for _, tool := range toolsRes.Tools {
+		byName[tool.Name] = tool
+	}
+	for _, name := range []string{"list_metrics", "describe_metric", "get_metric", "open_metrics_explorer"} {
+		tool, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing tool %q in ListTools", name)
+		}
+		uiMeta, ok := tool.Meta["ui"].(map[string]any)
+		if !ok {
+			t.Fatalf("tool %q missing _meta.ui: %+v", name, tool.Meta)
+		}
+		if name == "open_metrics_explorer" {
+			if uri, _ := uiMeta["resourceUri"].(string); uri != AppResourceURI {
+				t.Errorf("open_metrics_explorer resourceUri = %q, want %q", uri, AppResourceURI)
+			}
+		}
+	}
+
+	readRes, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: AppResourceURI})
+	if err != nil {
+		t.Fatalf("ReadResource failed: %v", err)
+	}
+	if len(readRes.Contents) != 1 {
+		t.Fatalf("ReadResource contents len = %d, want 1", len(readRes.Contents))
+	}
+	if readRes.Contents[0].MIMEType != AppMIMEType {
+		t.Errorf("resource MIME = %q, want %q", readRes.Contents[0].MIMEType, AppMIMEType)
+	}
+	if !strings.Contains(readRes.Contents[0].Text, "<html") {
+		t.Errorf("unexpected resource HTML: %q", readRes.Contents[0].Text)
+	}
+}
+
+func TestEndToEndPersonaRBACAndQueries(t *testing.T) {
+	t.Parallel()
+
+	httpSrv := setupTestServer(t)
+	ctx := context.Background()
+
+	// Alice: analyst only.
+	alice := connectAsUser(t, httpSrv.URL, "")
+
+	listRes, err := alice.CallTool(ctx, &mcp.CallToolParams{Name: "list_metrics", Arguments: map[string]any{}})
+	if err != nil || listRes.IsError {
+		t.Fatalf("alice list_metrics failed: err=%v res=%+v", err, listRes)
+	}
+	catalog := decodeStructured[metrics.CatalogView](t, listRes)
+	if catalog.User != "alice" || !slices.Equal(catalog.Roles, []string{"analyst"}) {
+		t.Fatalf("alice catalog identity = user:%q roles:%v", catalog.User, catalog.Roles)
+	}
+	if len(catalog.Metrics) != 4 {
+		t.Fatalf("alice catalog count = %d, want 4", len(catalog.Metrics))
+	}
+	for _, m := range catalog.Metrics {
+		wantAccess := m.Key == "requests" || m.Key == "tokens"
+		if m.Accessible != wantAccess {
+			t.Errorf("alice catalog %q accessible = %v, want %v", m.Key, m.Accessible, wantAccess)
+		}
+	}
+
+	// Alice describe_metric works on locked metric and reports accessible=false.
+	descRes, err := alice.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "describe_metric",
+		Arguments: map[string]any{"metric": "cost_usd"},
+	})
+	if err != nil || descRes.IsError {
+		t.Fatalf("alice describe_metric failed: err=%v res=%+v", err, descRes)
+	}
+	desc := decodeStructured[metrics.DescriptionView](t, descRes)
+	if desc.View != "describe" || desc.Accessible || desc.RequiredRole != "finance" {
+		t.Errorf("alice describe_metric(cost_usd) = %+v", desc)
+	}
+
+	// Alice get_metric requests total -> 7 points (service: all).
+	totalRes, err := alice.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_metric",
+		Arguments: map[string]any{"metric": "requests", "days": 7, "group_by": "total"},
+	})
+	if err != nil || totalRes.IsError {
+		t.Fatalf("alice get_metric(requests total) failed: err=%v res=%+v", err, totalRes)
+	}
+	totalSeries := decodeStructured[metrics.SeriesView](t, totalRes)
+	if len(totalSeries.Points) != 7 {
+		t.Fatalf("alice requests total len = %d, want 7", len(totalSeries.Points))
+	}
+	for _, pt := range totalSeries.Points {
+		if pt.Service != "all" {
+			t.Errorf("total point service = %q, want all", pt.Service)
+		}
+	}
+
+	// Alice get_metric requests by service -> 21 multi-series points.
+	multiRes, err := alice.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_metric",
+		Arguments: map[string]any{"metric": "requests", "days": 7, "group_by": "service"},
+	})
+	if err != nil || multiRes.IsError {
+		t.Fatalf("alice get_metric(requests service) failed: err=%v res=%+v", err, multiRes)
+	}
+	multiSeries := decodeStructured[metrics.SeriesView](t, multiRes)
+	if len(multiSeries.Points) != 21 {
+		t.Fatalf("alice requests multi-series len = %d, want 21", len(multiSeries.Points))
+	}
+
+	// Alice get_metric cost_usd -> IsError == true containing "access denied".
+	deniedRes, err := alice.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_metric",
+		Arguments: map[string]any{"metric": "cost_usd"},
+	})
+	if err != nil {
+		t.Fatalf("alice get_metric(cost_usd) protocol error: %v", err)
+	}
+	if !deniedRes.IsError || !strings.Contains(extractText(deniedRes), "access denied") {
+		t.Fatalf("alice get_metric(cost_usd) expected IsError with access denied, got IsError=%v text=%q", deniedRes.IsError, extractText(deniedRes))
+	}
+
+	// Alice open_metrics_explorer({}) -> structuredContent.view == "list".
+	openRes, err := alice.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "open_metrics_explorer",
+		Arguments: map[string]any{},
+	})
+	if err != nil || openRes.IsError {
+		t.Fatalf("alice open_metrics_explorer({}) failed: err=%v res=%+v", err, openRes)
+	}
+	openCatalog := decodeStructured[metrics.CatalogView](t, openRes)
+	if openCatalog.View != "list" {
+		t.Fatalf("open_metrics_explorer({}) view = %q, want list", openCatalog.View)
+	}
+
+	// Alice open_metrics_explorer({metric: "requests"}) -> structuredContent.view == "series".
+	openSeriesRes, err := alice.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "open_metrics_explorer",
+		Arguments: map[string]any{"metric": "requests", "days": 7},
+	})
+	if err != nil || openSeriesRes.IsError {
+		t.Fatalf("alice open_metrics_explorer(requests) failed: err=%v res=%+v", err, openSeriesRes)
+	}
+	openSeries := decodeStructured[metrics.SeriesView](t, openSeriesRes)
+	if openSeries.View != "series" || len(openSeries.Points) != 7 {
+		t.Fatalf("open_metrics_explorer(requests) = view:%q points:%d, want series/7", openSeries.View, len(openSeries.Points))
+	}
+
+	// Bob: analyst + finance.
+	bob := connectAsUser(t, httpSrv.URL, "bob")
+	bobCost, err := bob.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_metric",
+		Arguments: map[string]any{"metric": "cost_usd"},
+	})
+	if err != nil || bobCost.IsError {
+		t.Fatalf("bob get_metric(cost_usd) failed: err=%v res=%+v", err, bobCost)
+	}
+	bobSRE, err := bob.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_metric",
+		Arguments: map[string]any{"metric": "p95_latency_ms"},
+	})
+	if err != nil {
+		t.Fatalf("bob get_metric(p95_latency_ms) protocol error: %v", err)
+	}
+	if !bobSRE.IsError {
+		t.Fatal("bob get_metric(p95_latency_ms) expected IsError=true")
+	}
+
+	// Charlie: analyst + finance + sre -> all 4 succeed.
+	charlie := connectAsUser(t, httpSrv.URL, "charlie")
+	for _, key := range []string{"requests", "tokens", "cost_usd", "p95_latency_ms"} {
+		res, err := charlie.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "get_metric",
+			Arguments: map[string]any{"metric": key},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("charlie get_metric(%q) failed: err=%v res=%+v", key, err, res)
+		}
+	}
+}
