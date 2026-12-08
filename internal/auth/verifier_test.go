@@ -33,8 +33,8 @@ func newJWKSFixture(t *testing.T) *jwksFixture {
 	}
 	const kid = "test-key-1"
 
-	nEnc := base64.RawURLEncoding.EncodeToString(priv.PublicKey.N.Bytes())
-	eEnc := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(priv.PublicKey.E)).Bytes())
+	nEnc := base64.RawURLEncoding.EncodeToString(priv.N.Bytes())
+	eEnc := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(priv.E)).Bytes())
 
 	payload := map[string]any{
 		"keys": []map[string]any{

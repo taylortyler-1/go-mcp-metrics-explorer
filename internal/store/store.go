@@ -159,7 +159,7 @@ func (s *Store) Seed(ctx context.Context, anchorUTC time.Time, days int, reset b
 	if err != nil {
 		return 0, fmt.Errorf("prepare seed insert: %w", err)
 	}
-	defer stmt.Close()
+	defer func() { _ = stmt.Close() }()
 
 	anchorDay := anchorUTC.UTC().Truncate(24 * time.Hour)
 	inserted := 0
@@ -209,7 +209,7 @@ func (s *Store) ListServices(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list services: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	services := []string{}
 	for rows.Next() {
@@ -297,7 +297,7 @@ func (s *Store) QueryMetric(ctx context.Context, metricKey string, filter metric
 	if err != nil {
 		return nil, fmt.Errorf("query metric %q: %w", metricKey, err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	points := []metrics.DataPoint{}
 	for rows.Next() {
