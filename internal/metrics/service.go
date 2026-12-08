@@ -170,10 +170,11 @@ func (s *Service) GetMetric(ctx context.Context, user string, roles []string, me
 		return SeriesView{}, fmt.Errorf("%w: unknown service %q", ErrInvalidFilter, normFilter.Service)
 	}
 
-	points, err := s.store.QueryMetric(ctx, def.Key, normFilter)
+	qr, err := s.store.QueryMetric(ctx, def.Key, normFilter)
 	if err != nil {
 		return SeriesView{}, fmt.Errorf("query metric %q: %w", def.Key, err)
 	}
+	points := qr.Points
 	if points == nil {
 		points = []DataPoint{}
 	}
@@ -187,6 +188,7 @@ func (s *Service) GetMetric(ctx context.Context, user string, roles []string, me
 		RequiredRole:      def.RequiredRole,
 		Filter:            normFilter,
 		AvailableServices: available,
+		Summary:           qr.Summary,
 		Points:            points,
 	}, nil
 }

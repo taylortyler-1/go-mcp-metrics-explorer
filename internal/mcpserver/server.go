@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -200,8 +199,28 @@ func formatDescriptionSummary(v metrics.DescriptionView) string {
 		v.Name, v.Key, v.Unit, role, v.Accessible, v.Description)
 }
 
+func formatSummaryLine(s metrics.SeriesSummary, unit string) string {
+	if s.Days == 0 {
+		return ""
+	}
+	if s.Total != nil {
+		return fmt.Sprintf("window_total=%s, daily_avg=%s, latest(%s)=%s, peak(%s %s)=%s",
+			formatMetricValue(*s.Total, unit),
+			formatMetricValue(s.DailyAvg, unit),
+			s.LatestDate, formatMetricValue(s.LatestValue, unit),
+			s.PeakDate, s.PeakService, formatMetricValue(s.PeakValue, unit),
+		)
+	}
+	return fmt.Sprintf("days=%d, daily_avg=%s, latest(%s)=%s, peak(%s %s)=%s",
+		s.Days,
+		formatMetricValue(s.DailyAvg, unit),
+		s.LatestDate, formatMetricValue(s.LatestValue, unit),
+		s.PeakDate, s.PeakService, formatMetricValue(s.PeakValue, unit),
+	)
+}
+
 func formatExplorerSeriesSummary(v metrics.SeriesView) string {
-	stats := summarizeSeriesStats(v)
+	stats := formatSummaryLine(v.Summary, v.Unit)
 	if stats == "" {
 		return fmt.Sprintf("Opened Metrics Explorer on %s (%s, unit=%s) for %s: 0 points (service=%s, days=%d, group_by=%s).",
 			v.Name, v.Key, v.Unit, v.User, v.Filter.Service, v.Filter.Days, v.Filter.GroupBy)
@@ -220,65 +239,12 @@ func formatSeriesReport(v metrics.SeriesView) string {
 		return b.String()
 	}
 
-	fmt.Fprintf(&b, "Summary: %s\n", summarizeSeriesStats(v))
+	fmt.Fprintf(&b, "Summary: %s\n", formatSummaryLine(v.Summary, v.Unit))
 	b.WriteString("Daily values:\n")
 	for _, pt := range v.Points {
 		fmt.Fprintf(&b, "- %s [%s]: %s\n", pt.Date, pt.Service, formatMetricValue(pt.Value, v.Unit))
 	}
 	return strings.TrimSpace(b.String())
-}
-
-func summarizeSeriesStats(v metrics.SeriesView) string {
-	if len(v.Points) == 0 {
-		return ""
-	}
-
-	dailySum := make(map[string]float64)
-	dailyMax := make(map[string]float64)
-	peakPt := v.Points[0]
-
-	for _, pt := range v.Points {
-		dailySum[pt.Date] += pt.Value
-		if cur, ok := dailyMax[pt.Date]; !ok || pt.Value > cur {
-			dailyMax[pt.Date] = pt.Value
-		}
-		if pt.Value > peakPt.Value {
-			peakPt = pt
-		}
-	}
-
-	dates := make([]string, 0, len(dailySum))
-	for d := range dailySum {
-		dates = append(dates, d)
-	}
-	slices.Sort(dates)
-	latestDate := dates[len(dates)-1]
-
-	if v.Unit == "ms" {
-		var sumMax float64
-		for _, d := range dates {
-			sumMax += dailyMax[d]
-		}
-		avgPeak := sumMax / float64(len(dates))
-		return fmt.Sprintf("days=%d, daily_avg_peak=%s, latest(%s)=%s, window_peak(%s %s)=%s",
-			len(dates),
-			formatMetricValue(avgPeak, v.Unit),
-			latestDate, formatMetricValue(dailyMax[latestDate], v.Unit),
-			peakPt.Date, peakPt.Service, formatMetricValue(peakPt.Value, v.Unit),
-		)
-	}
-
-	var windowTotal float64
-	for _, d := range dates {
-		windowTotal += dailySum[d]
-	}
-	dailyAvg := windowTotal / float64(len(dates))
-	return fmt.Sprintf("window_total=%s, daily_avg=%s, latest(%s)=%s, peak(%s %s)=%s",
-		formatMetricValue(windowTotal, v.Unit),
-		formatMetricValue(dailyAvg, v.Unit),
-		latestDate, formatMetricValue(dailySum[latestDate], v.Unit),
-		peakPt.Date, peakPt.Service, formatMetricValue(peakPt.Value, v.Unit),
-	)
 }
 
 func formatMetricValue(val float64, unit string) string {

@@ -14,11 +14,17 @@ import (
 
 var _ metrics.Store = (*Store)(nil)
 
-var metricAggregations = map[string]string{
-	"requests":       "SUM(requests)",
-	"tokens":         "SUM(tokens)",
-	"cost_usd":       "ROUND(SUM(cost_usd), 2)",
-	"p95_latency_ms": "MAX(p95_latency_ms)",
+type metricSQLSpec struct {
+	aggExpr  string
+	avgExpr  string
+	additive bool
+}
+
+var metricSpecs = map[string]metricSQLSpec{
+	"requests":       {aggExpr: "SUM(requests)", avgExpr: "ROUND(AVG(daily_val), 2)", additive: true},
+	"tokens":         {aggExpr: "SUM(tokens)", avgExpr: "ROUND(AVG(daily_val), 2)", additive: true},
+	"cost_usd":       {aggExpr: "ROUND(SUM(cost_usd), 2)", avgExpr: "ROUND(AVG(daily_val), 2)", additive: true},
+	"p95_latency_ms": {aggExpr: "MAX(p95_latency_ms)", avgExpr: "ROUND(AVG(daily_val), 1)", additive: false},
 }
 
 const schemaSQL = `
@@ -225,11 +231,11 @@ func (s *Store) ListServices(ctx context.Context) ([]string, error) {
 	return services, nil
 }
 
-// QueryMetric returns daily time-series data points for a whitelisted metric and filter.
-func (s *Store) QueryMetric(ctx context.Context, metricKey string, filter metrics.QueryFilter) ([]metrics.DataPoint, error) {
-	aggExpr, ok := metricAggregations[metricKey]
+// QueryMetric returns daily time-series data points and SQL-computed window summary statistics.
+func (s *Store) QueryMetric(ctx context.Context, metricKey string, filter metrics.QueryFilter) (metrics.QueryResult, error) {
+	spec, ok := metricSpecs[metricKey]
 	if !ok {
-		return nil, fmt.Errorf("%w: %s", metrics.ErrUnknownMetric, metricKey)
+		return metrics.QueryResult{}, fmt.Errorf("%w: %s", metrics.ErrUnknownMetric, metricKey)
 	}
 
 	service := strings.TrimSpace(filter.Service)
@@ -241,20 +247,20 @@ func (s *Store) QueryMetric(ctx context.Context, metricKey string, filter metric
 		groupBy = metrics.GroupByTotal
 	}
 	if groupBy != metrics.GroupByTotal && groupBy != metrics.GroupByService {
-		return nil, fmt.Errorf("%w: group_by must be %q or %q", metrics.ErrInvalidFilter, metrics.GroupByTotal, metrics.GroupByService)
+		return metrics.QueryResult{}, fmt.Errorf("%w: group_by must be %q or %q", metrics.ErrInvalidFilter, metrics.GroupByTotal, metrics.GroupByService)
 	}
 
 	var maxDate string
 	if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(date), '') FROM daily_usage").Scan(&maxDate); err != nil {
-		return nil, fmt.Errorf("lookup latest date: %w", err)
+		return metrics.QueryResult{}, fmt.Errorf("lookup latest date: %w", err)
 	}
 	if maxDate == "" {
-		return []metrics.DataPoint{}, nil
+		return metrics.QueryResult{Points: []metrics.DataPoint{}}, nil
 	}
 
 	maxDateParsed, err := time.Parse("2006-01-02", maxDate)
 	if err != nil {
-		return nil, fmt.Errorf("parse latest date %q: %w", maxDate, err)
+		return metrics.QueryResult{}, fmt.Errorf("parse latest date %q: %w", maxDate, err)
 	}
 	days := filter.Days
 	if days <= 0 {
@@ -262,40 +268,88 @@ func (s *Store) QueryMetric(ctx context.Context, metricKey string, filter metric
 	}
 	cutoffDate := maxDateParsed.AddDate(0, 0, -(days - 1)).Format("2006-01-02")
 
-	var (
-		query string
-		args  []any
-	)
-	switch {
-	case service == "all" && groupBy == metrics.GroupByTotal:
-		query = fmt.Sprintf(`
-			SELECT date, 'all' AS service, %s AS value
-			FROM daily_usage
-			WHERE date >= ?
-			GROUP BY date
-			ORDER BY date ASC`, aggExpr)
-		args = []any{cutoffDate}
-	case service == "all" && groupBy == metrics.GroupByService:
-		query = fmt.Sprintf(`
-			SELECT date, service, %s AS value
-			FROM daily_usage
-			WHERE date >= ?
-			GROUP BY date, service
-			ORDER BY date ASC, service ASC`, aggExpr)
-		args = []any{cutoffDate}
-	default:
-		query = fmt.Sprintf(`
-			SELECT date, service, %s AS value
-			FROM daily_usage
-			WHERE date >= ? AND service = ?
-			GROUP BY date, service
-			ORDER BY date ASC`, aggExpr)
+	whereClause := "WHERE date >= ?"
+	args := []any{cutoffDate}
+	if service != "all" {
+		whereClause = "WHERE date >= ? AND service = ?"
 		args = []any{cutoffDate, service}
 	}
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	var (
+		seriesCTE   string
+		pointsQuery string
+	)
+	if service == "all" && groupBy == metrics.GroupByTotal {
+		seriesCTE = fmt.Sprintf(`
+			SELECT date, 'all' AS service, %s AS val
+			FROM filtered
+			GROUP BY date`, spec.aggExpr)
+		pointsQuery = fmt.Sprintf(`
+			SELECT date, 'all' AS service, %s AS value
+			FROM daily_usage
+			%s
+			GROUP BY date
+			ORDER BY date ASC`, spec.aggExpr, whereClause)
+	} else {
+		seriesCTE = fmt.Sprintf(`
+			SELECT date, service, %s AS val
+			FROM filtered
+			GROUP BY date, service`, spec.aggExpr)
+		pointsQuery = fmt.Sprintf(`
+			SELECT date, service, %s AS value
+			FROM daily_usage
+			%s
+			GROUP BY date, service
+			ORDER BY date ASC, service ASC`, spec.aggExpr, whereClause)
+	}
+
+	summaryQuery := fmt.Sprintf(`
+		WITH filtered AS (
+			SELECT date, service, requests, tokens, cost_usd, p95_latency_ms
+			FROM daily_usage
+			%s
+		),
+		daily_rollup AS (
+			SELECT date, %s AS daily_val
+			FROM filtered
+			GROUP BY date
+		),
+		series_points AS (%s)
+		SELECT
+			(SELECT COUNT(*) FROM daily_rollup),
+			COALESCE((SELECT %s FROM filtered), 0),
+			COALESCE((SELECT %s FROM daily_rollup), 0),
+			COALESCE((SELECT date FROM daily_rollup ORDER BY date DESC LIMIT 1), ''),
+			COALESCE((SELECT daily_val FROM daily_rollup ORDER BY date DESC LIMIT 1), 0),
+			COALESCE((SELECT date FROM series_points ORDER BY val DESC, date DESC, service ASC LIMIT 1), ''),
+			COALESCE((SELECT service FROM series_points ORDER BY val DESC, date DESC, service ASC LIMIT 1), ''),
+			COALESCE((SELECT val FROM series_points ORDER BY val DESC, date DESC, service ASC LIMIT 1), 0)`,
+		whereClause, spec.aggExpr, seriesCTE, spec.aggExpr, spec.avgExpr)
+
+	var (
+		summary     metrics.SeriesSummary
+		windowTotal float64
+	)
+	if err := s.db.QueryRowContext(ctx, summaryQuery, args...).Scan(
+		&summary.Days,
+		&windowTotal,
+		&summary.DailyAvg,
+		&summary.LatestDate,
+		&summary.LatestValue,
+		&summary.PeakDate,
+		&summary.PeakService,
+		&summary.PeakValue,
+	); err != nil {
+		return metrics.QueryResult{}, fmt.Errorf("query metric summary %q: %w", metricKey, err)
+	}
+	if spec.additive && summary.Days > 0 {
+		totalCopy := windowTotal
+		summary.Total = &totalCopy
+	}
+
+	rows, err := s.db.QueryContext(ctx, pointsQuery, args...)
 	if err != nil {
-		return nil, fmt.Errorf("query metric %q: %w", metricKey, err)
+		return metrics.QueryResult{}, fmt.Errorf("query metric %q: %w", metricKey, err)
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -303,12 +357,15 @@ func (s *Store) QueryMetric(ctx context.Context, metricKey string, filter metric
 	for rows.Next() {
 		var dp metrics.DataPoint
 		if err := rows.Scan(&dp.Date, &dp.Service, &dp.Value); err != nil {
-			return nil, fmt.Errorf("scan data point: %w", err)
+			return metrics.QueryResult{}, fmt.Errorf("scan data point: %w", err)
 		}
 		points = append(points, dp)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate data points: %w", err)
+		return metrics.QueryResult{}, fmt.Errorf("iterate data points: %w", err)
 	}
-	return points, nil
+	return metrics.QueryResult{
+		Summary: summary,
+		Points:  points,
+	}, nil
 }

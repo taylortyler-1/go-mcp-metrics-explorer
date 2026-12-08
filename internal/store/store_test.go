@@ -78,7 +78,7 @@ func TestQueryMetricModesAndMetrics(t *testing.T) {
 	}
 
 	// GroupByTotal for 7 days -> 7 points with Service == "all".
-	totalPts, err := st.QueryMetric(ctx, "requests", metrics.QueryFilter{
+	totalRes, err := st.QueryMetric(ctx, "requests", metrics.QueryFilter{
 		Service: "all",
 		Days:    7,
 		GroupBy: metrics.GroupByTotal,
@@ -86,10 +86,16 @@ func TestQueryMetricModesAndMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryMetric total failed: %v", err)
 	}
-	if len(totalPts) != 7 {
-		t.Fatalf("total points len = %d, want 7", len(totalPts))
+	if len(totalRes.Points) != 7 {
+		t.Fatalf("total points len = %d, want 7", len(totalRes.Points))
 	}
-	for _, pt := range totalPts {
+	if totalRes.Summary.Days != 7 || totalRes.Summary.Total == nil || *totalRes.Summary.Total <= 0 {
+		t.Fatalf("unexpected total summary: %+v", totalRes.Summary)
+	}
+	if totalRes.Summary.LatestDate != "2026-12-08" || totalRes.Summary.PeakValue < totalRes.Summary.LatestValue {
+		t.Errorf("unexpected latest/peak in summary: %+v", totalRes.Summary)
+	}
+	for _, pt := range totalRes.Points {
 		if pt.Service != "all" {
 			t.Errorf("total point service = %q, want all", pt.Service)
 		}
@@ -99,7 +105,7 @@ func TestQueryMetricModesAndMetrics(t *testing.T) {
 	}
 
 	// GroupByService across all services for 7 days -> 21 points (7 * 3).
-	multiPts, err := st.QueryMetric(ctx, "requests", metrics.QueryFilter{
+	multiRes, err := st.QueryMetric(ctx, "requests", metrics.QueryFilter{
 		Service: "all",
 		Days:    7,
 		GroupBy: metrics.GroupByService,
@@ -107,12 +113,15 @@ func TestQueryMetricModesAndMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryMetric multi-series failed: %v", err)
 	}
-	if len(multiPts) != 21 {
-		t.Fatalf("multi-series points len = %d, want 21", len(multiPts))
+	if len(multiRes.Points) != 21 {
+		t.Fatalf("multi-series points len = %d, want 21", len(multiRes.Points))
+	}
+	if multiRes.Summary.Total == nil || *multiRes.Summary.Total != *totalRes.Summary.Total {
+		t.Errorf("multi-series window total = %v, want %v", multiRes.Summary.Total, totalRes.Summary.Total)
 	}
 
 	// Single service filter -> 7 points all for llm-inference.
-	singlePts, err := st.QueryMetric(ctx, "tokens", metrics.QueryFilter{
+	singleRes, err := st.QueryMetric(ctx, "tokens", metrics.QueryFilter{
 		Service: "llm-inference",
 		Days:    7,
 		GroupBy: metrics.GroupByService,
@@ -120,18 +129,18 @@ func TestQueryMetricModesAndMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryMetric single service failed: %v", err)
 	}
-	if len(singlePts) != 7 {
-		t.Fatalf("single-service points len = %d, want 7", len(singlePts))
+	if len(singleRes.Points) != 7 {
+		t.Fatalf("single-service points len = %d, want 7", len(singleRes.Points))
 	}
-	for _, pt := range singlePts {
+	for _, pt := range singleRes.Points {
 		if pt.Service != "llm-inference" {
 			t.Errorf("single-service point service = %q, want llm-inference", pt.Service)
 		}
 	}
 
-	// All 4 metric keys execute cleanly.
+	// All 4 metric keys execute cleanly; p95_latency_ms omits additive Total.
 	for _, key := range []string{"requests", "tokens", "cost_usd", "p95_latency_ms"} {
-		pts, err := st.QueryMetric(ctx, key, metrics.QueryFilter{
+		qr, err := st.QueryMetric(ctx, key, metrics.QueryFilter{
 			Service: "all",
 			Days:    14,
 			GroupBy: metrics.GroupByTotal,
@@ -139,8 +148,14 @@ func TestQueryMetricModesAndMetrics(t *testing.T) {
 		if err != nil {
 			t.Fatalf("QueryMetric(%q) failed: %v", key, err)
 		}
-		if len(pts) != 14 {
-			t.Fatalf("QueryMetric(%q) len = %d, want 14", key, len(pts))
+		if len(qr.Points) != 14 {
+			t.Fatalf("QueryMetric(%q) len = %d, want 14", key, len(qr.Points))
+		}
+		if key == "p95_latency_ms" && qr.Summary.Total != nil {
+			t.Errorf("p95_latency_ms summary.Total = %v, want nil for non-additive metric", *qr.Summary.Total)
+		}
+		if key != "p95_latency_ms" && qr.Summary.Total == nil {
+			t.Errorf("%s summary.Total = nil, want non-nil", key)
 		}
 	}
 
@@ -156,7 +171,7 @@ func TestQueryMetricEmptyTable(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
 
-	pts, err := st.QueryMetric(ctx, "requests", metrics.QueryFilter{
+	qr, err := st.QueryMetric(ctx, "requests", metrics.QueryFilter{
 		Service: "all",
 		Days:    7,
 		GroupBy: metrics.GroupByTotal,
@@ -164,7 +179,7 @@ func TestQueryMetricEmptyTable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryMetric on empty table failed: %v", err)
 	}
-	if len(pts) != 0 {
-		t.Fatalf("QueryMetric on empty table returned %d points, want 0", len(pts))
+	if len(qr.Points) != 0 || qr.Summary.Days != 0 {
+		t.Fatalf("QueryMetric on empty table returned %+v, want 0 points/days", qr)
 	}
 }

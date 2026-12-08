@@ -45,9 +45,27 @@ type DataPoint struct {
 	Value   float64 `json:"value"`
 }
 
+// SeriesSummary holds window-level rollup statistics computed by the store.
+type SeriesSummary struct {
+	Days        int      `json:"days"`
+	Total       *float64 `json:"total,omitempty"`
+	DailyAvg    float64  `json:"dailyAvg"`
+	LatestDate  string   `json:"latestDate,omitempty"`
+	LatestValue float64  `json:"latestValue"`
+	PeakDate    string   `json:"peakDate,omitempty"`
+	PeakService string   `json:"peakService,omitempty"`
+	PeakValue   float64  `json:"peakValue"`
+}
+
+// QueryResult bundles the daily series points and window summary computed by Store.
+type QueryResult struct {
+	Summary SeriesSummary
+	Points  []DataPoint
+}
+
 // Store defines the persistence contract required by the metrics domain service.
 type Store interface {
-	QueryMetric(ctx context.Context, metricKey string, filter QueryFilter) ([]DataPoint, error)
+	QueryMetric(ctx context.Context, metricKey string, filter QueryFilter) (QueryResult, error)
 	ListServices(ctx context.Context) ([]string, error)
 }
 
@@ -82,13 +100,14 @@ type DescriptionView struct {
 
 // SeriesView is the structured output returned by get_metric.
 type SeriesView struct {
-	View              string      `json:"view"`
-	User              string      `json:"user"`
-	Key               string      `json:"key"`
-	Name              string      `json:"name"`
-	Unit              string      `json:"unit"`
-	RequiredRole      string      `json:"requiredRole,omitempty"`
-	Filter            QueryFilter `json:"filter"`
-	AvailableServices []string    `json:"availableServices"`
-	Points            []DataPoint `json:"points"`
+	View              string        `json:"view"`
+	User              string        `json:"user"`
+	Key               string        `json:"key"`
+	Name              string        `json:"name"`
+	Unit              string        `json:"unit"`
+	RequiredRole      string        `json:"requiredRole,omitempty"`
+	Filter            QueryFilter   `json:"filter"`
+	AvailableServices []string      `json:"availableServices"`
+	Summary           SeriesSummary `json:"summary"`
+	Points            []DataPoint   `json:"points"`
 }

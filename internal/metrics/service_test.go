@@ -10,17 +10,21 @@ import (
 type stubStore struct {
 	services          []string
 	points            []DataPoint
+	summary           SeriesSummary
 	queryCalled       bool
 	listServicesCalls int
 	lastKey           string
 	lastFilter        QueryFilter
 }
 
-func (s *stubStore) QueryMetric(_ context.Context, metricKey string, filter QueryFilter) ([]DataPoint, error) {
+func (s *stubStore) QueryMetric(_ context.Context, metricKey string, filter QueryFilter) (QueryResult, error) {
 	s.queryCalled = true
 	s.lastKey = metricKey
 	s.lastFilter = filter
-	return s.points, nil
+	return QueryResult{
+		Summary: s.summary,
+		Points:  s.points,
+	}, nil
 }
 
 func (s *stubStore) ListServices(_ context.Context) ([]string, error) {
