@@ -26,6 +26,10 @@
       {
         "name": "admin",
         "description": "Full administrative access across all metrics"
+      },
+      {
+        "name": "offline_access",
+        "description": "${role_offline-access}"
       }
     ]
   },
@@ -254,6 +258,7 @@
             "roles",
             "web-origins",
             "acr",
+            "offline_access",
             "mcp:tools"
           ]
         }
@@ -298,6 +303,9 @@
         "web-origins",
         "acr",
         "mcp:tools"
+      ],
+      "optionalClientScopes": [
+        "offline_access"
       ]
     }
   ],
@@ -317,7 +325,8 @@
         }
       ],
       "realmRoles": [
-        "analyst"
+        "analyst",
+        "offline_access"
       ]
     },
     {
@@ -336,7 +345,8 @@
       ],
       "realmRoles": [
         "analyst",
-        "finance"
+        "finance",
+        "offline_access"
       ]
     },
     {
@@ -356,7 +366,8 @@
       "realmRoles": [
         "analyst",
         "finance",
-        "sre"
+        "sre",
+        "offline_access"
       ]
     }
   ]
