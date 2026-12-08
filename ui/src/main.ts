@@ -44,6 +44,17 @@ interface DataPoint {
   value: number;
 }
 
+interface SeriesSummary {
+  days: number;
+  total?: number;
+  dailyAvg: number;
+  latestDate?: string;
+  latestValue: number;
+  peakDate?: string;
+  peakService?: string;
+  peakValue: number;
+}
+
 interface SeriesView {
   view: 'series';
   user: string;
@@ -53,6 +64,7 @@ interface SeriesView {
   requiredRole?: string;
   filter: QueryFilter;
   availableServices: string[];
+  summary: SeriesSummary;
   points: DataPoint[];
 }
 
@@ -446,9 +458,9 @@ function renderDescribeView(data: DescriptionView): HTMLElement {
 
 function renderSummaryStats(data: SeriesView): HTMLElement {
   const grid = el('div', 'stats-grid');
-  const points = data.points;
+  const s = data.summary;
 
-  if (points.length === 0) {
+  if (!s || s.days === 0 || data.points.length === 0) {
     const emptyCard = el('div', 'stat-card');
     emptyCard.appendChild(el('div', 'stat-label', 'Points'));
     emptyCard.appendChild(el('div', 'stat-value', '0'));
@@ -456,41 +468,21 @@ function renderSummaryStats(data: SeriesView): HTMLElement {
     return grid;
   }
 
-  // Group daily values across dates so multi-series sums/latest reflect daily totals cleanly.
-  const dailyTotals = new Map<string, number>();
-  const dailyMax = new Map<string, number>();
-  for (const pt of points) {
-    dailyTotals.set(pt.date, (dailyTotals.get(pt.date) ?? 0) + pt.value);
-    const prevMax = dailyMax.get(pt.date);
-    dailyMax.set(pt.date, prevMax === undefined ? pt.value : Math.max(prevMax, pt.value));
-  }
-
-  const dates = Array.from(dailyTotals.keys()).sort();
-  const latestDate = dates[dates.length - 1];
-  const isLatency = data.unit === 'ms';
-
-  const seriesValues = isLatency
-    ? dates.map((d) => dailyMax.get(d) ?? 0)
-    : dates.map((d) => dailyTotals.get(d) ?? 0);
-
-  const total = seriesValues.reduce((acc, v) => acc + v, 0);
-  const avg = total / seriesValues.length;
-  const latest = seriesValues[seriesValues.length - 1];
-  const peak = Math.max(...points.map((p) => p.value));
-
-  const cards: Array<[string, string]> = isLatency
-    ? [
-        ['Days', String(dates.length)],
-        ['Daily Avg Peak', formatCompact(avg, data.unit)],
-        [`Latest (${latestDate.slice(5)})`, formatCompact(latest, data.unit)],
-        ['Window Peak', formatCompact(peak, data.unit)],
-      ]
-    : [
-        ['Window Total', formatCompact(total, data.unit)],
-        ['Daily Average', formatCompact(avg, data.unit)],
-        [`Latest (${latestDate.slice(5)})`, formatCompact(latest, data.unit)],
-        ['Peak Point', formatCompact(peak, data.unit)],
-      ];
+  const latestLabel = s.latestDate ? `Latest (${s.latestDate.slice(5)})` : 'Latest';
+  const cards: Array<[string, string]> =
+    s.total !== undefined
+      ? [
+          ['Window Total', formatCompact(s.total, data.unit)],
+          ['Daily Average', formatCompact(s.dailyAvg, data.unit)],
+          [latestLabel, formatCompact(s.latestValue, data.unit)],
+          ['Peak Point', formatCompact(s.peakValue, data.unit)],
+        ]
+      : [
+          ['Days', String(s.days)],
+          ['Daily Average', formatCompact(s.dailyAvg, data.unit)],
+          [latestLabel, formatCompact(s.latestValue, data.unit)],
+          ['Window Peak', formatCompact(s.peakValue, data.unit)],
+        ];
 
   for (const [label, value] of cards) {
     const card = el('div', 'stat-card');
