@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"flag"
 	"io"
 	"log/slog"
 	"net/http"
@@ -290,5 +292,95 @@ func TestRunServeDefaultSubcommandAndGracefulShutdown(t *testing.T) {
 	out := stdout.String()
 	if !strings.Contains(out, "running in DEV AUTH mode") || !strings.Contains(out, "shutting down server") {
 		t.Errorf("unexpected serve logs:\n%s", out)
+	}
+}
+
+func TestRunHelpUnknownAndJSONDebugLogs(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+	if err := run(context.Background(), []string{"help"}, &stdout, &stderr, emptyGetenv); err != nil {
+		t.Fatalf("run(\"help\") failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Usage: metrics-server <subcommand> [flags]") {
+		t.Errorf("run(\"help\") missing usage text:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(context.Background(), []string{"--help"}, &stdout, &stderr, emptyGetenv); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("run(\"--help\") err = %v, want flag.ErrHelp", err)
+	}
+	if !strings.Contains(stderr.String(), "Usage of serve:") {
+		t.Errorf("run(\"--help\") missing serve flag usage:\n%s", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	err := run(context.Background(), []string{"not-a-subcommand"}, &stdout, &stderr, emptyGetenv)
+	if err == nil || !strings.Contains(err.Error(), "unknown subcommand") {
+		t.Fatalf("unknown subcommand err = %v, want unknown subcommand error", err)
+	}
+	if !strings.Contains(stderr.String(), "Usage: metrics-server <subcommand> [flags]") {
+		t.Errorf("unknown subcommand stderr missing usage text:\n%s", stderr.String())
+	}
+
+	// Verify --log-format=json with --log-level=debug emits structured JSON logs.
+	dbPath := filepath.Join(t.TempDir(), "json-log.db")
+	stdout.Reset()
+	stderr.Reset()
+	if err := run(context.Background(), []string{
+		"migrate",
+		"--db-dsn=file:" + dbPath,
+		"--log-format=json",
+		"--log-level=debug",
+	}, &stdout, &stderr, emptyGetenv); err != nil {
+		t.Fatalf("run(migrate json debug) failed: %v", err)
+	}
+	var logEntry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &logEntry); err != nil {
+		t.Fatalf("expected JSON log line, got %q: %v", stdout.String(), err)
+	}
+	if logEntry["msg"] != "database migrations applied" {
+		t.Errorf("JSON log msg = %v, want database migrations applied", logEntry["msg"])
+	}
+}
+
+func TestReadyzReturns503WhenStoreClosed(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+
+	cfg := &config.Config{
+		Env:            "development",
+		AuthMode:       "dev",
+		DevUser:        "alice",
+		ResourceURL:    "http://localhost:8080/mcp",
+		PublicBaseURL:  "http://localhost:8080",
+		OAuthIssuerURL: "http://localhost:8081/realms/mcp",
+		RequiredScope:  "mcp:tools",
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	handler, err := buildServeHandler(ctx, cfg, st, logger)
+	if err != nil {
+		t.Fatalf("buildServeHandler failed: %v", err)
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close failed: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /readyz after store close status = %d, want 503", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"not ready"`) {
+		t.Errorf("GET /readyz body = %q, want not ready", rec.Body.String())
 	}
 }

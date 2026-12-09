@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -281,6 +283,18 @@ func TestEndToEndPersonaRBACAndQueries(t *testing.T) {
 		t.Errorf("open_metrics_explorer text should include headline stats without full daily list, got:\n%s", openSeriesText)
 	}
 
+	// Alice open_metrics_explorer({metric: "cost_usd"}) -> IsError == true containing "access denied".
+	openDeniedRes, err := alice.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "open_metrics_explorer",
+		Arguments: map[string]any{"metric": "cost_usd"},
+	})
+	if err != nil {
+		t.Fatalf("alice open_metrics_explorer(cost_usd) protocol error: %v", err)
+	}
+	if !openDeniedRes.IsError || !strings.Contains(extractText(openDeniedRes), "access denied") {
+		t.Fatalf("alice open_metrics_explorer(cost_usd) expected IsError with access denied, got IsError=%v text=%q", openDeniedRes.IsError, extractText(openDeniedRes))
+	}
+
 	// Bob: analyst + finance.
 	bob := connectAsUser(t, httpSrv.URL, "bob")
 	bobCost, err := bob.CallTool(ctx, &mcp.CallToolParams{
@@ -359,5 +373,50 @@ func TestPreviewRoutes(t *testing.T) {
 	appBody := recApp.Body.String()
 	if !strings.Contains(appBody, "<html") || !strings.Contains(appBody, "<title>Metrics Explorer</title>") {
 		t.Errorf("GET /preview/app.html unexpected HTML (len=%d)", len(appBody))
+	}
+}
+
+func TestUIFileOverride(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	st, err := store.NewStore(":memory:")
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = st.Close()
+	})
+	svc := metrics.NewService(st)
+
+	// Valid UIFile override serves custom HTML on ReadResource.
+	customHTML := "<!doctype html><html><title>Custom Override</title><body>ok</body></html>"
+	tempFile := filepath.Join(t.TempDir(), "custom-ui.html")
+	if err := os.WriteFile(tempFile, []byte(customHTML), 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	srv := New(svc, Options{UIFile: tempFile})
+	httpSrv := httptest.NewServer(auth.NewDevAuthMiddleware("alice", nil)(NewHTTPHandler(srv, nil)))
+	t.Cleanup(httpSrv.Close)
+
+	session := connectAsUser(t, httpSrv.URL, "")
+	res, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: AppResourceURI})
+	if err != nil {
+		t.Fatalf("ReadResource(UIFile override) failed: %v", err)
+	}
+	if len(res.Contents) != 1 || res.Contents[0].Text != customHTML {
+		t.Fatalf("ReadResource(UIFile override) = %+v, want %q", res.Contents, customHTML)
+	}
+
+	// Nonexistent UIFile returns an error on ReadResource.
+	missingPath := filepath.Join(t.TempDir(), "does-not-exist.html")
+	missingSrv := New(svc, Options{UIFile: missingPath})
+	missingHTTP := httptest.NewServer(auth.NewDevAuthMiddleware("alice", nil)(NewHTTPHandler(missingSrv, nil)))
+	t.Cleanup(missingHTTP.Close)
+
+	missingSession := connectAsUser(t, missingHTTP.URL, "")
+	if _, err := missingSession.ReadResource(ctx, &mcp.ReadResourceParams{URI: AppResourceURI}); err == nil {
+		t.Fatal("ReadResource(missing UIFile) expected error, got nil")
 	}
 }

@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 )
 
@@ -249,5 +251,69 @@ func TestDevAuthMiddlewareAndProtectedResourceRoutes(t *testing.T) {
 		if !slices.Equal(meta.AuthorizationServers, []string{"http://localhost:8081/realms/mcp"}) {
 			t.Errorf("%s auth servers = %v", path, meta.AuthorizationServers)
 		}
+	}
+}
+
+func TestDevAuthOverridesAndCallerExtraction(t *testing.T) {
+	t.Parallel()
+
+	var gotCaller Caller
+	devHandler := NewDevAuthMiddleware("custom", []string{"sre"})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := CallerFromRequest(r.Context(), nil)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		gotCaller = c
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Default custom user and default roles override.
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	rec := httptest.NewRecorder()
+	devHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dev default override status = %d, want 200", rec.Code)
+	}
+	if gotCaller.Username != "custom" || !slices.Equal(gotCaller.Roles, []string{"sre"}) {
+		t.Errorf("dev default override caller = %+v, want custom [sre]", gotCaller)
+	}
+
+	// X-Debug-User + X-Debug-Roles CSV override.
+	req = httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req.Header.Set("X-Debug-User", "customuser")
+	req.Header.Set("X-Debug-Roles", "finance, sre")
+	rec = httptest.NewRecorder()
+	devHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dev CSV roles override status = %d, want 200", rec.Code)
+	}
+	if gotCaller.Username != "customuser" || !slices.Equal(gotCaller.Roles, []string{"finance", "sre"}) {
+		t.Errorf("dev CSV override caller = %+v, want customuser [finance sre]", gotCaller)
+	}
+
+	// CallerFromRequest returns error when no TokenInfo is present.
+	if _, err := CallerFromRequest(context.Background(), nil); err == nil {
+		t.Fatal("CallerFromRequest with no TokenInfo expected error, got nil")
+	}
+
+	// CallerFromRequest extracts []any roles from req.Extra.TokenInfo.Extra["roles"].
+	callReq := &mcp.CallToolRequest{
+		Extra: &mcp.RequestExtra{
+			TokenInfo: &sdkauth.TokenInfo{
+				UserID: "user-any-roles",
+				Extra: map[string]any{
+					"username": "dana",
+					"roles":    []any{"analyst", "finance"},
+				},
+			},
+		},
+	}
+	caller, err := CallerFromRequest(context.Background(), callReq)
+	if err != nil {
+		t.Fatalf("CallerFromRequest([]any roles) failed: %v", err)
+	}
+	if caller.Sub != "user-any-roles" || caller.Username != "dana" || !slices.Equal(caller.Roles, []string{"analyst", "finance"}) {
+		t.Errorf("CallerFromRequest([]any roles) = %+v, want sub=user-any-roles username=dana roles=[analyst finance]", caller)
 	}
 }
