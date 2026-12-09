@@ -1,0 +1,11 @@
+.git
+.github
+bin
+dist
+ui/node_modules
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+README.md
+LICENSE
