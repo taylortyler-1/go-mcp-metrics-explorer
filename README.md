@@ -156,6 +156,28 @@ With `make up` running (OAuth 2.1 + Keycloak DCR enabled on realm `mcp`):
   }
   ```
 
+- **ChatGPT (Web / Desktop — Developer Mode):** Because ChatGPT connects from OpenAI's cloud rather than `localhost`, expose both the MCP server (`:8080`) and Keycloak (`:8081`) over public **HTTPS** URLs (via deployment or tunnels such as Cloudflare Tunnel, `ngrok`, or Tailscale Funnel):
+
+  1. **Align Public HTTPS Origins & Audience Claim:** Given public HTTPS endpoints `https://<mcp-host>` (`→ :8080`) and `https://<auth-host>` (`→ :8081`):
+     - Update `included.custom.audience` on the `mcp:tools` audience mapper in `deploy/keycloak/realm-export.json` (or in Keycloak Admin under **Client scopes → `mcp:tools` → Mappers → `mcp-audience`**) to `https://<mcp-host>/mcp`.
+     - Configure the stack URLs so `iss`, `aud`, and RFC 9728 metadata match your public HTTPS origins:
+       ```bash
+       # keycloak
+       KC_HOSTNAME=https://<auth-host>
+
+       # mcp-server
+       METRICS_PUBLIC_BASE_URL=https://<mcp-host>
+       METRICS_RESOURCE_URL=https://<mcp-host>/mcp
+       METRICS_OAUTH_ISSUER_URL=https://<auth-host>/realms/mcp
+       # Inside Docker Compose, keep METRICS_OAUTH_JWKS_URL=http://keycloak:8080/realms/mcp/protocol/openid-connect/certs
+       ```
+  2. **Enable Developer Mode in ChatGPT:** Open **Settings → Connectors** (or **Advanced / Developer mode**) and toggle on **Developer mode** *(on Business/Enterprise workspaces, an admin must allow custom MCP connectors)*.
+  3. **Add Custom MCP Server:** Click **Create / Add custom MCP server**:
+     - **Name:** `Metrics Explorer`
+     - **Connection URL:** `https://<mcp-host>/mcp`
+     - **Authentication:** **OAuth** *(Keycloak's anonymous DCR automatically accepts ChatGPT's `https://chatgpt.com/connector_platform_oauth_redirect` callback without manual client credentials)*
+  4. **Authorize & Test:** Save the connector, click **Sign in** to authenticate against Keycloak (`alice`, `bob`, or `charlie` / `password`), then open a **new chat** with `Metrics Explorer` enabled to ask metric questions or run `open_metrics_explorer` inline.
+
 ## Twelve-Factor CLI Subcommands & Environment Reference
 
 ```bash
