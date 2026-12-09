@@ -1,34 +1,162 @@
 # Go MCP Metrics Explorer
 
-A Twelve-Factor Go MCP server (`github.com/modelcontextprotocol/go-sdk`) with OAuth 2.1 / OIDC JWT authentication (Keycloak), role-based metric access control (RBAC), SQLite persistence (`modernc.org/sqlite`), and an embedded single-file MCP App UI (`@modelcontextprotocol/ext-apps`).
+A production-structured, Twelve-Factor Go MCP server (`github.com/modelcontextprotocol/go-sdk`) featuring OAuth 2.1 / OIDC JWT authentication with Keycloak, server-side role-based metric access control (RBAC), pure-Go SQLite persistence (`modernc.org/sqlite`), and an embedded single-file SEP-1865 MCP App UI (`@modelcontextprotocol/ext-apps`).
 
-## Architecture & Boundaries
+## Feature Highlights
 
-- **`internal/metrics`**: Pure Go standard-library domain models, view DTOs (`CatalogView`, `DescriptionView`, `SeriesView`), RBAC evaluation (`HasAccess`), filter clamping, and `Store` interface. Zero database, HTTP, JWT, or MCP SDK imports.
-- **`internal/store`**: Pure-Go SQLite persistence (`WAL`, `busy_timeout`), schema migrations (`daily_usage`), deterministic 30-day multi-service seeding (`api-gateway`, `embeddings`, `llm-inference`), and whitelisted SQL aggregations.
-- **`internal/auth`**: OAuth 2.1 JWKS JWT verifier (`RS256`/`ES256`, `iss`, `aud`, `exp`, `mcp:tools` scope), RFC 9728 protected-resource metadata handlers, and dev-mode auth middleware (`X-Debug-User` / `X-Debug-Roles`).
+- **Pure-Go `CGO_ENABLED=0` Static Binary:** Zero Cgo dependencies; `modernc.org/sqlite` compiles cleanly into a distroless container (`gcr.io/distroless/static-debian12:nonroot`).
+- **OAuth 2.1 + RFC 9728 / RFC 8707 Audience Binding:** Validates `RS256`/`ES256` JWTs via OIDC JWKS, enforces issuer (`iss`), resource audience (`aud`), expiry (`exp`), and required scope (`mcp:tools`), and serves unauthenticated `/.well-known/oauth-protected-resource` discovery metadata.
+- **Server-Side RBAC:** Enforces role requirements (`finance`, `sre`, `admin`) inside the domain service before any query executes, returning structured tool errors on unauthorized access.
+- **Unified SQLite Aggregation:** Computes both daily time-series points and window-level rollup summaries (`SeriesSummary`) in SQLite using a whitelisted metric expression map—zero dynamic SQL concatenation and zero duplicate rollup logic.
+- **Embedded SEP-1865 MCP App UI:** Compiles a TypeScript + Vite single-file HTML bundle (`internal/mcpserver/ui/index.html`) served via `ui://metrics/app.html` (`text/html;profile=mcp-app`) alongside a local `/preview` dev harness.
+- **Twelve-Factor CLI:** Single binary exposing `serve`, `migrate`, `seed`, `catalog`, `healthcheck`, and `version` subcommands with `METRICS_*` environment variables and 1:1 `flag` overrides.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client["MCP Client / AI Host"] -->|"/mcp (Bearer JWT or Dev Auth)"| Auth["internal/auth (OIDC JWKS + RFC 9728)"]
+    Client -->|"/.well-known/oauth-protected-resource"| Auth
+    Browser["Dev Browser (/preview)"] -->|"postMessage (2026-01-26)"| Preview["Preview Host + Sandboxed Iframe"]
+    Preview -->|"JSON-RPC /mcp"| Auth
+    Auth -->|"Caller{Sub, Username, Roles}"| MCP["internal/mcpserver (Tools + ui://metrics/app.html)"]
+    MCP -->|"Service.List / Describe / GetMetric"| Domain["internal/metrics (Catalog, RBAC, Filter Bounds)"]
+    Domain -->|"Store interface"| Store["internal/store (modernc.org/sqlite + WAL)"]
+    Keycloak["Keycloak 26 (Realm: mcp)"] -.->|"OIDC JWKS + Tokens (mcp:tools)"| Auth
+    Keycloak -.->|"OAuth 2.1 Auth Code + PKCE / DCR"| Client
+```
+
+### Package Boundaries
+
+- **`internal/metrics`**: Pure Go standard-library domain models, view DTOs (`CatalogView`, `DescriptionView`, `SeriesView`, `SeriesSummary`), RBAC checks (`HasAccess`), filter normalization/clamping, and the `Store` interface.
+- **`internal/store`**: Pure-Go SQLite persistence (`WAL`, `busy_timeout=5000`), schema migrations (`daily_usage`), deterministic 30-day multi-service seeding (`api-gateway`, `embeddings`, `llm-inference`), health `Ping`, and whitelisted SQL aggregations.
+- **`internal/auth`**: OAuth 2.1 JWKS JWT verifier (`RS256`/`ES256`, `iss`, `aud`, `exp`, `mcp:tools` scope), RFC 9728 protected-resource metadata handlers, caller extraction (`CallerFromRequest`), and dev-mode auth middleware (`X-Debug-User` / `X-Debug-Roles`).
 - **`internal/config`**: Twelve-Factor `METRICS_*` environment configuration with 1:1 stdlib `flag` overrides and a production guard rejecting `auth-mode=dev` when `METRICS_ENV=production`.
-- **`internal/mcpserver`**: Stateless JSON Streamable HTTP MCP server (`Stateless: true`, `JSONResponse: true`), embedded `ui://metrics/app.html` resource (`text/html;profile=mcp-app`), 4 RBAC-enforced tools (`list_metrics`, `describe_metric`, `get_metric`, `open_metrics_explorer`), and the dev-only browser preview host (`/preview`).
+- **`internal/mcpserver`**: Stateless JSON Streamable HTTP MCP server (`Stateless: true`, `JSONResponse: true`), embedded `ui://metrics/app.html` resource, four RBAC-enforced tools (`list_metrics`, `describe_metric`, `get_metric`, `open_metrics_explorer`), and the dev-only browser preview host (`/preview`).
 - **`ui/`**: TypeScript + Vite single-file MCP App (`vite-plugin-singlefile`) compiling into `internal/mcpserver/ui/index.html`.
 - **`cmd/server`**: Single-binary CLI entrypoint with `serve`, `migrate`, `seed`, `catalog`, `healthcheck`, and `version` subcommands.
 
-## Metrics Catalog & RBAC Personas
+## Key Architectural Decisions
 
-| Key | Name | Unit | Required Role |
+1. **Strict Dependency Inversion (`internal/metrics` ← `internal/store`)**
+   `internal/metrics` depends strictly on the Go standard library—zero SQL, HTTP, JWT, or MCP SDK imports. Persistence is abstracted behind `metrics.Store`, and `internal/store` maps whitelisted metric keys to fixed SQL aggregation expressions (`metricSQLSpec`) rather than interpolating user input into queries.
+2. **Unified SQLite Computation (`SeriesSummary`)**
+   Both daily time-series points and window summary statistics (`Days`, `Total`, `DailyAvg`, `LatestDate`, `LatestValue`, `PeakDate`, `PeakService`, `PeakValue`) are computed in one CTE-backed SQLite query inside `internal/store`. Additive metrics (`requests`, `tokens`, `cost_usd`) compute window `Total` directly over raw rows (for example `ROUND(SUM(cost_usd), 2)`) to avoid double-rounding drift from summing pre-rounded daily values, while non-additive metrics (`p95_latency_ms`) use `MAX(p95_latency_ms)` and omit `Total` (`nil`). Neither `internal/mcpserver` nor the TypeScript UI performs rollup math.
+3. **Headless Tools + On-Demand UI Launcher (`open_metrics_explorer`)**
+   `list_metrics`, `describe_metric`, and `get_metric` declare `_meta.ui.visibility: ["model", "app"]`, allowing the LLM to answer direct metric questions cleanly in plain chat text without spawning an iframe. `open_metrics_explorer` declares `_meta.ui.resourceUri: "ui://metrics/app.html"` and launches the interactive multi-view SVG chart/catalog app only on demand; once mounted, the UI invokes `list_metrics`, `describe_metric`, and `get_metric` directly via JSON-RPC `postMessage` (`app.callServerTool`) with zero extra LLM round-trips.
+
+## Metrics Catalog & Demo RBAC Personas
+
+| Key | Name | Unit | Aggregation | Required Role |
+| :--- | :--- | :--- | :--- | :--- |
+| `requests` | Total API Requests | `count` | `SUM` (additive) | *(any authenticated user)* |
+| `tokens` | LLM Token Volume | `tokens` | `SUM` (additive) | *(any authenticated user)* |
+| `cost_usd` | Estimated Spend | `USD` | `ROUND(SUM, 2)` (additive) | `finance` |
+| `p95_latency_ms` | P95 Request Latency | `ms` | `MAX` (non-additive) | `sre` |
+
+Pre-seeded personas (available in `dev` mode via `X-Debug-User`, `catalog --as-user`, and Keycloak realm `mcp` with password `password`):
+
+| User | Roles | Accessible Metrics | Denied Metrics |
 | :--- | :--- | :--- | :--- |
-| `requests` | Total API Requests | `count` | *(any authenticated user)* |
-| `tokens` | LLM Token Volume | `tokens` | *(any authenticated user)* |
-| `cost_usd` | Estimated Spend | `USD` | `finance` |
-| `p95_latency_ms` | P95 Request Latency | `ms` | `sre` |
+| `alice` | `analyst` | `requests`, `tokens` | `cost_usd`, `p95_latency_ms` |
+| `bob` | `analyst`, `finance` | `requests`, `tokens`, `cost_usd` | `p95_latency_ms` |
+| `charlie` | `analyst`, `finance`, `sre` | `requests`, `tokens`, `cost_usd`, `p95_latency_ms` | *(none)* |
+| `admin` | `admin` | `requests`, `tokens`, `cost_usd`, `p95_latency_ms` | *(none)* |
 
-Pre-seeded personas (available in `dev` mode, `catalog --as-user`, and Keycloak realm `mcp` with password `password`):
+## Quickstart 1: Local Dev & Browser UI Preview
 
-- **`alice`** (`analyst`): accesses `requests`, `tokens`; denied on `cost_usd`, `p95_latency_ms`.
-- **`bob`** (`analyst`, `finance`): accesses `requests`, `tokens`, `cost_usd`; denied on `p95_latency_ms`.
-- **`charlie`** (`analyst`, `finance`, `sre`): accesses all 4 metrics.
-- **`admin`** (`admin`): full access override across all metrics.
+Run the server in `dev` auth mode with live UI file loading:
 
-## Twelve-Factor CLI Subcommands & Environment Variables
+```bash
+make dev
+```
+
+Open **`http://localhost:8080/preview`** in your browser. The dev preview host mounts the sandboxed MCP App iframe (`sandbox="allow-scripts"`) over the `@modelcontextprotocol/ext-apps` `postMessage` bridge (`2026-01-26`) and provides:
+
+- **Persona switcher** (`alice`, `bob`, `charlie`, `admin`) sending `X-Debug-User` on `/mcp` calls
+- **Boot actions** (`Launch Catalog`, `Launch Spend (RBAC test)`) to exercise interactive navigation and RBAC denial banners live
+- **Light / Dark theme toggle** pushing `ui/notifications/host-context-changed`
+
+For live frontend editing, run Vite in watch mode in a second terminal and refresh `/preview` after edits:
+
+```bash
+cd ui && npm run dev
+```
+
+## Quickstart 2: Full Keycloak OAuth 2.1 Stack
+
+Launch Keycloak 26 (`http://localhost:8081`, realm `mcp` auto-imported from `deploy/keycloak/realm-export.json`) and the distroless `mcp-server` container (`http://localhost:8080`):
+
+```bash
+make up
+```
+
+Verify RFC 9728 protected-resource metadata and call `/mcp` as `bob` (`analyst`, `finance`) using the pre-configured `mcp-cli` client:
+
+```bash
+curl -fsS http://localhost:8080/.well-known/oauth-protected-resource/mcp
+
+TOKEN=$(curl -fsS -X POST http://localhost:8081/realms/mcp/protocol/openid-connect/token \
+  -d 'client_id=mcp-cli' \
+  -d 'grant_type=password' \
+  -d 'username=bob' \
+  -d 'password=password' \
+  -d 'scope=openid mcp:tools' | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
+
+curl -fsS -X POST http://localhost:8080/mcp \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_metric","arguments":{"metric":"cost_usd"}}}'
+```
+
+Stop the Docker Compose stack with `make down`.
+
+### Connecting an MCP Assistant
+
+With `make up` running (OAuth 2.1 + Keycloak DCR enabled on realm `mcp`):
+
+- **Antigravity:** Add the server to `~/.gemini/config/mcp_config.json`:
+
+  ```json
+  {
+    "mcpServers": {
+      "metrics-explorer": {
+        "url": "http://localhost:8080/mcp"
+      }
+    }
+  }
+  ```
+
+  Then open **Customizations → Installed → MCP Servers**, click **Authenticate** next to `metrics-explorer`, and sign in with any demo persona (for example `bob` / `password`).
+
+- **VS Code (GitHub Copilot):** Add `.vscode/mcp.json` to your workspace:
+
+  ```json
+  {
+    "servers": {
+      "metrics-explorer": {
+        "type": "http",
+        "url": "http://localhost:8080/mcp"
+      }
+    }
+  }
+  ```
+
+- **Claude Desktop:** Bridge the OAuth-protected Streamable HTTP endpoint via `mcp-remote` in `claude_desktop_config.json`:
+
+  ```json
+  {
+    "mcpServers": {
+      "metrics-explorer": {
+        "command": "npx",
+        "args": ["-y", "mcp-remote", "http://localhost:8080/mcp"]
+      }
+    }
+  }
+  ```
+
+## Twelve-Factor CLI Subcommands & Environment Reference
 
 ```bash
 metrics-server serve       # Run HTTP/MCP server (default subcommand)
@@ -39,7 +167,7 @@ metrics-server healthcheck # Probe /healthz for container HEALTHCHECK
 metrics-server version     # Print binary and Go runtime version
 ```
 
-Key `METRICS_*` environment variables (all overridable 1:1 via CLI flags):
+All runtime settings use `METRICS_*` environment variables with 1:1 CLI flag overrides:
 
 | Variable | Flag | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -61,55 +189,14 @@ Key `METRICS_*` environment variables (all overridable 1:1 via CLI flags):
 | `METRICS_OAUTH_REQUIRED_SCOPE` | `--oauth-required-scope` | `mcp:tools` | Required scope for `/mcp` |
 | `METRICS_UI_FILE` | `--ui-file` | `""` | Disk HTML override for live UI development |
 
-## Local Dev & Interactive Browser UI Preview
-
-Start the server in `dev` mode with live UI reload:
-
-```bash
-make dev
-```
-
-Open **`http://localhost:8080/preview`** in your browser. The dev preview host renders the sandboxed MCP App iframe (`sandbox="allow-scripts"`) over the `@modelcontextprotocol/ext-apps` `postMessage` bridge (`2026-01-26`) and provides:
-
-- **Persona switcher** (`alice`, `bob`, `charlie`, `admin`) sending `X-Debug-User` on `/mcp` requests
-- **Boot actions** (`Launch Catalog`, `Launch Spend (RBAC test)`) to test RBAC error banners live
-- **Light / Dark theme toggle** pushing `ui/notifications/host-context-changed`
-
-Optionally run `cd ui && npm run dev` (`vite build --watch`) in another terminal and refresh `/preview` to see UI edits immediately.
-
-## Keycloak OAuth 2.1 Docker Compose Stack
-
-Launch Keycloak 26 (`http://localhost:8081`, realm `mcp` auto-imported from `deploy/keycloak/realm-export.json`) and the distroless `mcp-server` container (`http://localhost:8080`):
-
-```bash
-make up
-```
-
-Verify RFC 9728 discovery and obtain an access token for `bob` via the pre-configured `mcp-cli` client:
-
-```bash
-curl -fsS http://localhost:8080/.well-known/oauth-protected-resource/mcp
-
-TOKEN=$(curl -fsS -X POST http://localhost:8081/realms/mcp/protocol/openid-connect/token \
-  -d 'client_id=mcp-cli' \
-  -d 'grant_type=password' \
-  -d 'username=bob' \
-  -d 'password=password' \
-  -d 'scope=openid mcp:tools' | python3 -c 'import sys,json; print(json.load(sys.stdin)["access_token"])')
-
-curl -fsS -X POST http://localhost:8080/mcp \
-  -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_metric","arguments":{"metric":"cost_usd"}}}'
-```
-
-Stop the stack with `make down`.
-
-## Quality, Linting & Smoke Verification
+## Development, Linting & Smoke Tests
 
 ```bash
 make build   # Build Vite single-file UI and ./bin/metrics-server
 make check   # Run go vet, golangci-lint run/fmt, and go test -race -cover ./...
 make smoke   # Run end-to-end HTTP, MCP tool, and RBAC smoke checks against a temp DB
 ```
+
+## License
+
+Licensed under the [MIT License](LICENSE).
